@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<!--
+
+Logitech FFB Wheel adapter - wheel test page
+by Matheus Fraguas (sonik-br)
+https://github.com/sonik-br/lgff_wheel_adapter
+
+Runs classic Logitech force feedback commands on a wheel connected straight
+to the PC (WebHID, no adapter) and writes a short report of what the wheel
+does with each one. The report is what we need to support the wheel in the
+adapter's FFB handlers.
+
+-->
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LGFF Wheel Test</title>
+    <style>
+        :root {
+            --bg: #ffffff;
+            --fg: #1d1d1f;
+            --muted: #666;
+            --panel: #f3f3f5;
+            --border: #d0d0d6;
+            --accent: #007bff;
+            --warn: #b35c00;
+            --bad: #c62828;
+            --good: #2e7d32;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #17171a;
+                --fg: #e8e8ea;
+                --muted: #9a9aa2;
+                --panel: #232328;
+                --border: #3a3a42;
+                --accent: #4a9eff;
+                --warn: #f0a050;
+                --bad: #ef6b6b;
+                --good: #6bcf73;
+            }
+        }
+        body {
+            background: var(--bg);
+            color: var(--fg);
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 16px;
+            line-height: 1.45;
+        }
+        h1 { font-size: 1.5em; margin-bottom: 4px; }
+        .sub { color: var(--muted); margin-top: 0; }
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px 16px;
+            margin: 12px 0;
+        }
+        ol { padding-left: 20px; }
+        button {
+            padding: 9px 18px;
+            margin: 4px 8px 4px 0;
+            border: none;
+            border-radius: 6px;
+            background: var(--accent);
+            color: #fff;
+            font-size: 1em;
+            cursor: pointer;
+        }
+        button:disabled { opacity: 0.45; cursor: default; }
+        button.stop { background: var(--bad); }
+        button.secondary { background: var(--muted); }
+        #status { font-weight: 600; }
+        .warn { color: var(--warn); }
+        .bad { color: var(--bad); }
+        .good { color: var(--good); }
+        progress { width: 100%; height: 14px; }
+        textarea {
+            width: 100%;
+            box-sizing: border-box;
+            min-height: 320px;
+            background: var(--bg);
+            color: var(--fg);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-family: ui-monospace, Consolas, monospace;
+            font-size: 12px;
+            padding: 8px;
+        }
+        canvas {
+            width: 100%;
+            height: 140px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+        }
+        label { user-select: none; }
+    </style>
+</head>
+
+<body>
+    <h1>LGFF Wheel Test</h1>
+    <p class="sub">Measures what a Logitech wheel does with each classic force feedback command, for the
+        <a href="https://github.com/sonik-br/lgff_wheel_adapter">LGFF wheel adapter</a>. No adapter needed.</p>
+
+    <div class="panel">
+        <b>Before you start</b>
+        <ol>
+            <li>Use Chrome, Edge or Opera on a PC. Plug the wheel <b>straight into the PC</b> (not through the adapter), with its power supply if it has one.</li>
+            <li>Leave the Logitech software settings at their defaults. Close every game and app that uses the wheel.</li>
+            <li>Center the wheel and <b>let go of it</b>. Keep hands, cables and objects away from the rim: the test turns the wheel by itself, up to about half force.</li>
+            <li>The test takes about 2 minutes. You can stop it any time with <b>Stop</b>.</li>
+        </ol>
+    </div>
+
+    <div class="panel">
+        <button id="btnConnect">1. Connect wheel</button>
+        <button id="btnUsb" disabled>2. Read USB version (optional)</button>
+        <button id="btnRun" disabled>3. Run tests</button>
+        <button id="btnStop" class="stop" disabled>Stop</button>
+        <label><input type="checkbox" id="chkTraces" checked> Add position traces to the report</label>
+        <p id="status">Not connected.</p>
+        <progress id="progress" value="0" max="1"></progress>
+        <canvas id="plot" width="860" height="140"></canvas>
+    </div>
+
+    <div class="panel">
+        <b>Report</b>
+        <p class="sub">When the test ends, copy the report and send it to us.</p>
+        <button id="btnCopy" disabled>Copy report</button>
+        <button id="btnSave" class="secondary" disabled>Save as .txt</button>
+        <textarea id="report" readonly placeholder="The report appears here after the test."></textarea>
+    </div>
+
+<script>
+'use strict';
+
+const PAGE_VERSION = 1;
+
+// ---------------------------------------------------------------------------
+// Device, report layout
+// ---------------------------------------------------------------------------
+
+let dev = null;
+let usbBcd = null;          // bcdDevice from WebUSB, when the browser allows it
+let layout = null;          // { reportId, xOffset, xSize, xMax, inBytes, outBytes, outId, axes[] }
+let lastReport = null;      // last input report (Uint8Array)
+let samples = [];           // { t, x } while recording
+let recording = false;
+let reportTimes = [];       // input report timestamps, for the report rate
+let stopRequested = false;
+
+const statusEl = document.getElementById('status');
+const progressEl = document.getElementById('progress');
+const reportEl = document.getElementById('report');
+
+function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || '';
+}
+
+const hex2 = v => v.toString(16).toUpperCase().padStart(2, '0');
+const hex4 = v => v.toString(16).toUpperCase().padStart(4, '0');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Known classic (7-byte command) wheels. Others may still work.
+const KNOWN = {
+    0xC20E: 'WingMan Formula GP',
+    0xC293: 'WingMan Formula Force GP / GT Force',
+    0xC294: 'Driving Force / DF EX / DF Wireless / Driving Force RX / GT Force RX',
+    0xC295: 'MOMO Force',
+    0xCA03: 'MOMO Racing',
+    0xC298: 'Driving Force Pro / GT Force Pro',
+    0xC299: 'G25',
+    0xC29A: 'Driving Force GT',
+    0xC29B: 'G27',
+    0xC29C: 'Speed Force Wireless',
+    0xC24F: 'G29 (PS3/PC mode)',
+    0xC260: 'G29 (PS4 mode)',
+    0xC266: 'G923 PlayStation (PS3/PC mode)',
+    0xC267: 'G923 PlayStation (PS4 mode)',
+};
+// HID++ wheels: they don't take classic commands.
+const HIDPP = { 0xC261: 'G920 (Xbox mode)', 0xC262: 'G920', 0xC26D: 'G923 Xbox (Xbox mode)', 0xC26E: 'G923 Xbox' };
+
+// Finds the X axis (Generic Desktop 0x30) in the input report descriptor.
+// WebHID gives the items per collection; walk them depth first, in
+// descriptor order, and add up the bit offsets per report ID.
+function parseLayout(device) {
+    const inputs = new Map();   // reportId -> items[]
+    const outputs = new Map();  // reportId -> total bits
+    const walk = (cols) => {
+        for (const c of cols) {
+            for (const r of (c.inputReports || [])) {
+                if (!inputs.has(r.reportId)) inputs.set(r.reportId, []);
+                inputs.get(r.reportId).push(...r.items);
+            }
+            for (const r of (c.outputReports || [])) {
+                const bits = r.items.reduce((s, it) => s + it.reportSize * it.reportCount, 0);
+                outputs.set(r.reportId, (outputs.get(r.reportId) || 0) + bits);
+            }
+            walk(c.children || []);
+        }
+    };
+    walk(device.collections);
+
+    const axes = [];
+    let found = null;
+    for (const [reportId, items] of inputs) {
+        let bit = 0;
+        for (const it of items) {
+            let usages = it.usages || [];
+            if (it.isRange && usages.length === 0 && it.usageMaximum >= it.usageMinimum) {
+                usages = [];
+                for (let u = it.usageMinimum; u <= it.usageMaximum; u++) usages.push(u);
+            }
+            for (let i = 0; i < it.reportCount; i++) {
+                const usage = usages.length ? usages[Math.min(i, usages.length - 1)] : null;
+                const page = usage === null ? 0 : (usage >>> 16);
+                const id = usage === null ? 0 : (usage & 0xFFFF);
+                const field = { reportId, offset: bit + i * it.reportSize, size: it.reportSize,
+                                max: it.logicalMaximum, usage: usage === null ? '-' : hex4(page) + ':' + hex4(id),
+                                constant: it.isConstant };
+                if (!it.isConstant && page === 0x0001 && id >= 0x30 && id <= 0x36) axes.push(field);
+                if (!found && !it.isConstant && page === 0x0001 && id === 0x30) found = field;
+            }
+            bit += it.reportSize * it.reportCount;
+        }
+        if (found && found.reportId === reportId) {
+            found.inBytes = Math.ceil(bit / 8);
+        }
+    }
+    if (!found) return null;
+    let outId = 0, outBytes = 7;
+    if (outputs.size) {
+        const [id, bits] = [...outputs.entries()][0];
+        outId = id;
+        outBytes = Math.max(7, Math.ceil(bits / 8));
+    }
+    return { reportId: found.reportId, xOffset: found.offset, xSize: found.size,
+             xMax: found.max > 0 ? found.max : (1 << found.size) - 1,
+             inBytes: found.inBytes, outBytes, outId, outCount: outputs.size, axes };
+}
+
+function readBits(bytes, offset, size) {
+    let v = 0;
+    for (let i = 0; i < size; i++) {
+        const b = offset + i;
+        if ((bytes[b >> 3] >> (b & 7)) & 1) v |= (1 << i);
+    }
+    return v >>> 0;
+}
+
+function onInputReport(e) {
+    if (!layout || e.reportId !== layout.reportId) return;
+    const data = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
+    lastReport = Uint8Array.from(data);
+    const t = performance.now();
+    reportTimes.push(t);
+    if (reportTimes.length > 4000) reportTimes.splice(0, 2000);
+    if (recording) samples.push({ t, x: readBits(data, layout.xOffset, layout.xSize) });
+}
+
+function currentX() {
+    return lastReport ? readBits(lastReport, layout.xOffset, layout.xSize) : null;
+}
+
+async function send(hex) {
+    const bytes = hex.trim().split(/\s+/).map(h => parseInt(h, 16));
+    const buf = new Uint8Array(layout.outBytes);
+    buf.set(bytes.slice(0, layout.outBytes));
+    await dev.sendReport(layout.outId, buf);
+    await sleep(4); // classic wheels drop commands sent back to back
+}
+
+// ---------------------------------------------------------------------------
+// Connect
+// ---------------------------------------------------------------------------
+
+document.getElementById('btnConnect').addEventListener('click', async () => {
+    if (!('hid' in navigator)) {
+        setStatus('This browser has no WebHID. Use Chrome or Edge on a PC.', 'bad');
+        return;
+    }
+    try {
+        const list = await navigator.hid.requestDevice({ filters: [{ vendorId: 0x046D }] });
+        if (!list.length) return;
+        dev = list[0];
+        if (!dev.opened) await dev.open();
+        layout = parseLayout(dev);
+        if (!layout) {
+            setStatus('Could not find the wheel axis in this device. Is it a wheel?', 'bad');
+            return;
+        }
+        dev.addEventListener('inputreport', onInputReport);
+        const name = KNOWN[dev.productId] || HIDPP[dev.productId] || 'unknown model';
+        if (HIDPP[dev.productId]) {
+            setStatus(`Connected: ${dev.productName} (${hex4(dev.productId)}). This wheel uses HID++, not the classic commands this test sends.`, 'warn');
+        } else {
+            setStatus(`Connected: ${dev.productName} (046D:${hex4(dev.productId)}, ${name}). Click 2 to read the USB version, then center the wheel, let go and run the tests.`, 'good');
+        }
+        document.getElementById('btnRun').disabled = false;
+        document.getElementById('btnUsb').disabled = !('usb' in navigator);
+    } catch (err) {
+        setStatus('Connect failed: ' + err.message, 'bad');
+    }
+});
+
+// bcdDevice isn't in WebHID. WebUSB can read it from the device descriptor
+// without opening the device, if the browser lists the wheel at all.
+document.getElementById('btnUsb').addEventListener('click', async () => {
+    try {
+        const u = await navigator.usb.requestDevice({ filters: [{ vendorId: dev.vendorId, productId: dev.productId }] });
+        usbBcd = (u.deviceVersionMajor << 8) | (u.deviceVersionMinor << 4) | u.deviceVersionSubminor;
+        setStatus(`USB version (bcdDevice): 0x${hex4(usbBcd)}. Center the wheel, let go and press 3 to run the tests.`, 'good');
+    } catch (err) {
+        setStatus('USB version not available in this browser (' + err.message + '). The test still works without it. Center the wheel, let go and press 3 to run the tests.', 'warn');
+    }
+});
+
+document.getElementById('btnStop').addEventListener('click', async () => {
+    stopRequested = true;
+    await stopAll();
+    setStatus('Stopped.', 'warn');
+});
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+const C = {
+    STOP_ALL: 'F3 00 00 00 00 00 00',
+    STOP_F0: '13 00 00 00 00 00 00',
+    STOP_F1: '23 00 00 00 00 00 00',
+    STOP_F0F1: '33 00 00 00 00 00 00',
+    DEFAULT_SPRING_ON: 'F4 00 00 00 00 00 00',
+    DEFAULT_SPRING_OFF: 'F5 00 00 00 00 00 00',
+    // Low-res spring on F1 (works on every classic wheel): recenters the
+    // wheel between tests and loads it during the timed tests.
+    CENTER_SPRING: '21 01 7F 80 22 00 C0',
+};
+
+async function stopAll() {
+    if (!dev || !dev.opened) return;
+    try { await send(C.STOP_ALL); } catch (e) { /* ignore */ }
+}
+
+function checkStop() {
+    if (stopRequested) throw new Error('stopped');
+}
+
+let center = 0, span = 1;
+
+// Spring on F1 until the wheel stays near the center (or 2.5 s). The spring
+// keeps playing; free tests stop it themselves.
+async function recenter() {
+    await send(C.CENTER_SPRING);
+    const start = performance.now();
+    let stillSince = performance.now();
+    let last = currentX();
+    while (performance.now() - start < 2500) {
+        await sleep(50);
+        checkStop();
+        const x = currentX();
+        if (x === null) continue;
+        if (Math.abs(x - last) > span * 0.003) stillSince = performance.now();
+        last = x;
+        if (performance.now() - stillSince > 300 && performance.now() - start > 400) break;
+    }
+}
+
+// Records the wheel position for `ms` while running `actions` (list of
+// [delay_ms, command]). Returns samples relative to t0 and to the start x.
+async function record(ms, actions) {
+    samples = [];
+    // Wheels only report on change: without a report yet, the first sample
+    // is the best start position we have.
+    let x0 = currentX();
+    recording = true;
+    const t0 = performance.now();
+    for (const [at, cmd] of actions) {
+        const wait = at - (performance.now() - t0);
+        if (wait > 0) await sleep(wait);
+        checkStop();
+        await send(cmd);
+    }
+    const rest = ms - (performance.now() - t0);
+    if (rest > 0) await sleep(rest);
+    recording = false;
+    if (x0 === null && samples.length) x0 = samples[0].x;
+    const out = samples.map(s => ({ t: s.t - t0, x: s.x }));
+    drawPlot(out, x0);
+    return { x0, s: out };
+}
+
+// Movement analysis. "dx" is in wheel counts, positive = X increases
+// (turning right on Logitech wheels).
+function analyze(rec) {
+    const { x0, s } = rec;
+    const thr = Math.max(2, span * 0.004);
+    let first = null, peak = 0, peakT = 0, minDx = 0, maxDx = 0;
+    for (const p of s) {
+        const dx = p.x - x0;
+        if (first === null && Math.abs(dx) >= thr) first = p.t;
+        if (dx > maxDx) maxDx = dx;
+        if (dx < minDx) minDx = dx;
+        if (Math.abs(dx) > Math.abs(peak)) { peak = dx; peakT = p.t; }
+    }
+    const end = s.length ? s[s.length - 1].x - x0 : 0;
+    return { first, peak, peakT, maxDx, minDx, end, n: s.length };
+}
+
+// Time of the first turnaround: the wheel moves one way, then clearly back.
+function turnaround(rec) {
+    const { x0, s } = rec;
+    const thr = Math.max(4, span * 0.01);
+    let ext = 0, extT = null, dir = 0;
+    for (const p of s) {
+        const dx = p.x - x0;
+        if (!dir) {
+            if (Math.abs(dx) >= thr) { dir = Math.sign(dx); ext = dx; extT = p.t; }
+            continue;
+        }
+        if (dir * dx > dir * ext) { ext = dx; extT = p.t; }
+        else if (dir * (ext - dx) >= thr) return { t: extT, dir, ext };
+    }
+    return null;
+}
+
+// Counts direction changes (for periodic effects) and the mean period.
+function oscillation(rec) {
+    const { s } = rec;
+    const thr = Math.max(4, span * 0.006);
+    if (!s.length) return { turns: 0, period: null };
+    let dir = 0, hi = s[0].x, lo = s[0].x, ext = 0, extT = 0;
+    const turns = [];
+    for (const p of s) {
+        if (!dir) {
+            hi = Math.max(hi, p.x);
+            lo = Math.min(lo, p.x);
+            if (p.x - lo >= thr) { dir = 1; ext = p.x; extT = p.t; }
+            else if (hi - p.x >= thr) { dir = -1; ext = p.x; extT = p.t; }
+            continue;
+        }
+        if (dir * (p.x - ext) > 0) { ext = p.x; extT = p.t; }
+        else if (dir * (ext - p.x) >= thr) { turns.push(extT); dir = -dir; ext = p.x; extT = p.t; }
+    }
+    const period = turns.length >= 3 ? 2 * (turns[turns.length - 1] - turns[0]) / (turns.length - 1) : null;
+    return { turns: turns.length, period };
+}
+
+const pct = dx => (100 * dx / span).toFixed(1) + '%';
+const dirName = dx => dx > 0 ? 'RIGHT(X+)' : dx < 0 ? 'LEFT(X-)' : 'none';
+const ms = v => v === null || v === undefined ? '-' : Math.round(v) + 'ms';
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const results = [];   // report lines
+const traces = [];    // { name, s }
+
+function addResult(line) {
+    results.push(line);
+}
+
+function addTrace(name, rec) {
+    // Every 8 ms is plenty: t,x pairs relative to the start position.
+    let lastT = -1e9;
+    const pts = [];
+    for (const p of rec.s) {
+        if (p.t - lastT >= 8) { pts.push(Math.round(p.t) + ':' + (p.x - rec.x0)); lastT = p.t; }
+    }
+    traces.push(name + ' ' + pts.join(','));
+}
+
+// A force on F0 against the center spring: direction, size, reaction, and
+// whether it ends by itself.
+async function loadedTest(name, cmd, holdMs, totalMs, extra) {
+    await recenter();
+    const actions = [[0, cmd]];
+    if (holdMs) actions.push([holdMs, C.STOP_F0]);
+    const rec = await record(totalMs, actions);
+    await send(C.STOP_F0);
+    const a = analyze(rec);
+    const back = Math.abs(a.end) < Math.max(Math.abs(a.peak) * 0.25, span * 0.01);
+    let line = `${name}: `;
+    if (Math.abs(a.peak) < Math.max(3, span * 0.004)) line += 'no movement';
+    else line += `${dirName(a.peak)} peak ${pct(a.peak)} at ${ms(a.peakT)}, first move ${ms(a.first)}, end ${pct(a.end)}${back ? ' (back to center)' : ' (still pushed)'}`;
+    if (extra) line += extra(rec, a);
+    addResult(line);
+    addTrace(name, rec);
+    return { rec, a };
+}
+
+// No spring: a short push alone, then with a resistance effect on F1.
+async function freePush(level, ms_) {
+    const rec = await record(500, [[0, `11 00 ${level} 80 80 80 00`], [ms_, C.STOP_F0]]);
+    await send(C.STOP_F0);
+    return rec;
+}
+
+async function resistanceTest(name, cmd, baseline) {
+    await recenter();
+    await send(C.STOP_F1);
+    await sleep(150);
+    await send(cmd);
+    await sleep(30);
+    const rec = await freePush('B0', 250);
+    await send(C.STOP_F1);
+    const d = Math.abs(analyze(rec).peak);
+    const ratio = baseline > 0 ? d / baseline : 0;
+    addResult(`${name}: travel ${pct(d)} vs ${pct(baseline)} without (x${ratio.toFixed(2)})${ratio < 0.7 ? ' -> works' : ' -> no effect?'}`);
+    addTrace(name, rec);
+}
+
+// Spring-type effects on F1: the wheel is pushed by a constant on F0 and
+// should stop part way (a plateau) instead of running to the lock.
+async function springTest(name, cmds, freeTravel) {
+    await recenter();
+    await send(C.STOP_F1);
+    await sleep(150);
+    for (const c of cmds) await send(c);
+    await sleep(30);
+    const rec = await record(900, [[0, '11 00 A8 80 80 80 00'], [700, C.STOP_F0]]);
+    await send(C.STOP_F0);
+    for (const c of cmds) if (c.startsWith('21')) await send(C.STOP_F1);
+    const a = analyze(rec);
+    const d = Math.abs(a.peak);
+    addResult(`${name}: deflection ${pct(d)} vs ${pct(freeTravel)} free${d < freeTravel * 0.7 ? ' -> works' : ' -> no effect?'}`);
+    addTrace(name, rec);
+}
+
+async function runTests() {
+    results.length = 0;
+    traces.length = 0;
+    stopRequested = false;
+
+    const steps = [];
+    const step = (label, fn) => steps.push({ label, fn });
+
+    // Start clean: no effects, no default spring.
+    step('Stopping all effects', async () => {
+        await stopAll();
+        await send(C.DEFAULT_SPRING_OFF);
+        await sleep(300);
+        // The wheel only sends a report when something changes, and the first
+        // one after connecting can be stale (a DF Wireless sent X=0): nudge
+        // it so there is a fresh position before the first test, then recenter.
+        await send('11 00 9C 80 80 80 00');
+        await sleep(150);
+        await send(C.STOP_F0);
+        await recenter();
+        await send(C.STOP_F1);
+        await sleep(200);
+        const x = currentX();
+        addResult(`Idle: X=${x} of ${layout.xMax} (${pct(x - center)} from mid); report ${hexBytes(lastReport)}`);
+    });
+
+    step('Constant force, both directions', async () => {
+        await loadedTest('Constant 00 L=C0', '11 00 C0 80 80 80 00', 500, 900);
+        await loadedTest('Constant 00 L=40', '11 00 40 80 80 80 00', 500, 900);
+    });
+
+    // The wheel's own force curve: free pushes at rising constant levels.
+    // The acceleration from the first movement to 6 % of the axis is
+    // proportional to the motor force minus friction (same method as the
+    // web config's Calibration tab), so acceleration vs level is the curve
+    // shape whatever the motor's strength. (Deflection against a spring was
+    // too small and noisy on a DF Wireless.)
+    step('Force curve (level sweep)', async () => {
+        const pts = [], cells = [];
+        const thr = Math.max(2, span * 0.004), far = span * 0.06;
+        for (const p of [10, 15, 20, 25, 30, 35, 40, 50]) {
+            await recenter();
+            await send(C.STOP_F1);
+            await sleep(200);
+            const level = Math.round(0x80 + p * 1.27);
+            const rec = await record(500, [[0, `11 00 ${hex2(level)} 80 80 80 00`], [400, C.STOP_F0]]);
+            await send(C.STOP_F0);
+            const s0 = rec.s.find(q => Math.abs(q.x - rec.x0) >= thr);
+            const s1 = rec.s.find(q => Math.abs(q.x - rec.x0) >= far);
+            addTrace(`Force curve ${p}%`, rec);
+            if (!s0 || !s1 || s1.t <= s0.t) { cells.push(`${p}%=-`); continue; }
+            const dt = (s1.t - s0.t) / 1000;
+            const a = 2 * (Math.abs(s1.x - rec.x0) - Math.abs(s0.x - rec.x0)) / span * 100 / (dt * dt); // % of axis / s^2
+            pts.push([p, a]);
+            cells.push(`${p}%=${Math.round(a)}`);
+        }
+        addResult('Force curve (left, free push, acceleration in %axis/s2): ' + cells.join(' '));
+        if (pts.length < 3) { addResult('Force curve fit: not enough points'); return; }
+        // Straight line through the points: slope, where it crosses zero
+        // (breakaway) and how straight it is (R2).
+        const n = pts.length;
+        const mx = pts.reduce((s, q) => s + q[0], 0) / n, my = pts.reduce((s, q) => s + q[1], 0) / n;
+        let sxy = 0, sxx = 0, syy = 0;
+        for (const [x, y] of pts) { sxy += (x - mx) * (y - my); sxx += (x - mx) ** 2; syy += (y - my) ** 2; }
+        const slope = sxx ? sxy / sxx : 0;
+        const r2 = sxx && syy ? (sxy * sxy) / (sxx * syy) : 0;
+        const zero = slope ? mx - my / slope : 0;
+        addResult(`Force curve fit: ${slope.toFixed(1)} per %, zero at ${zero.toFixed(1)}%, R2 ${r2.toFixed(3)}`);
+    });
+
+    step('Variable, static level', async () => {
+        await loadedTest('Variable 08 L=C0 static', '11 08 C0 80 00 00 00', 500, 900);
+    });
+
+    step('Variable with stepping', async () => {
+        // From 0x70 (light right push) up: the push turns left when the
+        // level passes 0x80. Byte 4 = T1/S1 (PDF). Stepping runs to full
+        // force, so each one is stopped at about a third (~0.5 ms loops).
+        for (const [ts, hold] of [['81', 250], ['F1', 450]]) {
+            await loadedTest(`Variable 08 70 step b4=${ts}`, `11 08 70 80 ${ts} 00 00`, hold, 1000,
+                rec => { const r = turnaround(rec); return r ? `, turns at ${ms(r.t)}` : ', no turn (not stepping?)'; });
+        }
+    });
+
+    step('Ramp', async () => {
+        // L1=C0 L2=40, D=0: should go 40 -> C0 and stop. T/S in byte 5 (PDF)
+        // and in byte 6 (what a DFGT reads).
+        const tr = rec => { const r = turnaround(rec); return r ? `, turns at ${ms(r.t)}` : ', no turn'; };
+        await loadedTest('Ramp 09 C0 40 TS b5=41', '11 09 C0 40 00 41 00', 0, 1800, tr);
+        await loadedTest('Ramp 09 C0 40 TS b6=41', '11 09 C0 40 00 00 41', 0, 1800, tr);
+        await loadedTest('Ramp 09 C0 40 TS b6=F1', '11 09 C0 40 00 00 F1', 0, 2600, tr);
+        await loadedTest('Ramp 09 C0 40 TS b6=F2', '11 09 C0 40 00 00 F2', 0, 1800, tr);
+    });
+
+    step('Periodic effects', async () => {
+        const osc = rec => { const o = oscillation(rec); return `, ${o.turns} turns${o.period ? ', period ' + ms(o.period) : ''}`; };
+        await loadedTest('Sawtooth up 04', '11 04 B0 50 80 00 F2', 2000, 2300, osc);
+        await loadedTest('Sawtooth down 05', '11 05 B0 50 80 00 F2', 2000, 2300, osc);
+        await loadedTest('Trapezoid 06', '11 06 B0 50 40 40 F2', 2000, 2300, osc);
+        await loadedTest('Rectangle 07', '11 07 B0 50 FF FF 00', 2000, 2300, osc);
+        await loadedTest('Square 0A', '11 0A 60 00 01 08 00', 2000, 2300, osc);
+    });
+
+    let freeTravel = 0;
+    step('Free push (no spring)', async () => {
+        await recenter();
+        await send(C.STOP_F1);
+        await sleep(200);
+        const rec = await freePush('B0', 250);
+        const a = analyze(rec);
+        freeTravel = Math.abs(a.peak);
+        addResult(`Free push 00 L=B0 250ms: ${dirName(a.peak)} ${pct(a.peak)}, first move ${ms(a.first)}, peak at ${ms(a.peakT)}`);
+        addTrace('Free push', rec);
+    });
+
+    step('Dampers and friction', async () => {
+        await resistanceTest('Damper 02 K=6', '21 02 06 00 06 00 00', freeTravel);
+        await resistanceTest('Hi-res damper 0C K=C', '21 0C 0C 00 0C 00 FF', freeTravel);
+        await resistanceTest('Friction 0E', '21 0E C0 C0 FF 00 00', freeTravel);
+    });
+
+    let longTravel = 0;
+    step('Springs', async () => {
+        await recenter();
+        await send(C.STOP_F1);
+        await sleep(200);
+        const rec = await record(900, [[0, '11 00 A8 80 80 80 00'], [700, C.STOP_F0]]);
+        await send(C.STOP_F0);
+        longTravel = Math.abs(analyze(rec).peak);
+        addTrace('Free push long', rec);
+        await springTest('Spring 01 K=3', ['21 01 7F 80 33 00 C0'], longTravel);
+        await springTest('Hi-res spring 0B K=6', ['21 0B 80 80 66 00 C0'], longTravel);
+        await springTest('Auto-center 03 K=3', ['21 03 03 03 C0 00 00'], longTravel);
+        await springTest('Hi-res auto-center 0D K=6', ['21 0D 06 06 C0 00 00'], longTravel);
+        await springTest('Default spring F4', [C.DEFAULT_SPRING_ON], longTravel);
+        await send(C.DEFAULT_SPRING_OFF);
+        await springTest('Default spring FE 03 + F4', ['FE 03 03 03 C0 00 00', C.DEFAULT_SPRING_ON], longTravel);
+        await send(C.DEFAULT_SPRING_OFF);
+        await springTest('Default spring FE 0D + F4', ['FE 0D 06 06 C0 00 00', C.DEFAULT_SPRING_ON], longTravel);
+        await send(C.DEFAULT_SPRING_OFF);
+    });
+
+    step('Smallest force that moves the wheel', async () => {
+        let moved = null;
+        for (const p of [4, 6, 8, 10, 12, 14, 17, 20, 24, 30]) {
+            await recenter();
+            await send(C.STOP_F1);
+            await sleep(250);
+            const level = Math.round(0x80 + p * 1.27);
+            const rec = await record(450, [[0, `11 00 ${hex2(level)} 80 80 80 00`], [350, C.STOP_F0]]);
+            await send(C.STOP_F0);
+            if (Math.abs(analyze(rec).peak) >= Math.max(3, span * 0.004)) { moved = p; addTrace(`Min force ${p}%`, rec); break; }
+        }
+        addResult(`Min force (left, from rest): ${moved === null ? 'none up to 30%' : moved + '%'}`);
+    });
+
+    step('Report rate', async () => {
+        await recenter();
+        await send(C.STOP_F1);
+        reportTimes = [];
+        await record(700, [[0, '11 00 B0 80 80 80 00'], [200, '11 00 50 80 80 80 00'], [450, C.STOP_F0]]);
+        await send(C.STOP_F0);
+        const d = [];
+        for (let i = 1; i < reportTimes.length; i++) d.push(reportTimes[i] - reportTimes[i - 1]);
+        d.sort((a, b) => a - b);
+        const med = d.length ? d[Math.floor(d.length / 2)] : null;
+        addResult(`Input reports while moving: ${d.length + 1}, median interval ${med === null ? '-' : med.toFixed(1) + 'ms'}`);
+    });
+
+    const runBtn = document.getElementById('btnRun');
+    const stopBtn = document.getElementById('btnStop');
+    runBtn.disabled = true;
+    stopBtn.disabled = false;
+    progressEl.max = steps.length;
+    let error = null;
+    try {
+        center = layout.xMax / 2;
+        span = layout.xMax;
+        for (let i = 0; i < steps.length; i++) {
+            progressEl.value = i;
+            setStatus(`Test ${i + 1}/${steps.length}: ${steps[i].label}...`);
+            await steps[i].fn();
+        }
+        progressEl.value = steps.length;
+    } catch (err) {
+        error = err;
+    }
+    // End clean: no effects, default spring back on (as the wheel starts).
+    await stopAll();
+    try { await send(C.DEFAULT_SPRING_ON); } catch (e) { /* ignore */ }
+    runBtn.disabled = false;
+    stopBtn.disabled = true;
+
+    writeReport(error);
+    if (error && error.message !== 'stopped') setStatus('Test failed: ' + error.message, 'bad');
+    else if (error) setStatus('Stopped. The report has the tests that finished.', 'warn');
+    else setStatus('Done. Copy the report below and send it to us.', 'good');
+}
+
+document.getElementById('btnRun').addEventListener('click', () => runTests());
+
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+
+function hexBytes(b) {
+    return b ? Array.from(b, hex2).join(' ') : '-';
+}
+
+function writeReport(error) {
+    const L = [];
+    L.push(`LGFF wheel test v${PAGE_VERSION}  ${new Date().toISOString()}`);
+    L.push(`Device: ${hex4(dev.vendorId)}:${hex4(dev.productId)} "${dev.productName}"` +
+           ` (${KNOWN[dev.productId] || HIDPP[dev.productId] || 'unknown'})` +
+           `, bcdDevice ${usbBcd === null ? 'n/a' : '0x' + hex4(usbBcd)}`);
+    L.push(`Browser: ${navigator.userAgent}`);
+    L.push(`Axis X: report ${layout.reportId}, bits ${layout.xOffset}+${layout.xSize}, max ${layout.xMax};` +
+           ` input ${layout.inBytes}B, output id ${layout.outId} ${layout.outBytes}B`);
+    L.push('Axes: ' + layout.axes.map(a => `${a.usage}@${a.offset}/${a.size}`).join(' '));
+    L.push('Directions: X+ = right on Logitech wheels; % = share of the full axis (about 200 deg).');
+    if (error) L.push(`Ended early: ${error.message}`);
+    L.push('');
+    L.push(...results);
+    if (document.getElementById('chkTraces').checked && traces.length) {
+        L.push('');
+        L.push('Traces (ms:dx from start):');
+        L.push(...traces);
+    }
+    reportEl.value = L.join('\n');
+    document.getElementById('btnCopy').disabled = false;
+    document.getElementById('btnSave').disabled = false;
+}
+
+document.getElementById('btnCopy').addEventListener('click', async () => {
+    try {
+        await navigator.clipboard.writeText(reportEl.value);
+        setStatus('Report copied.', 'good');
+    } catch (e) {
+        reportEl.select();
+        document.execCommand('copy');
+    }
+});
+
+document.getElementById('btnSave').addEventListener('click', () => {
+    const blob = new Blob([reportEl.value], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `wheeltest_${dev ? hex4(dev.productId) : 'wheel'}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+});
+
+// ---------------------------------------------------------------------------
+// Plot of the last recording
+// ---------------------------------------------------------------------------
+
+function drawPlot(s, x0) {
+    const cv = document.getElementById('plot');
+    const ctx = cv.getContext('2d');
+    const w = cv.width, h = cv.height;
+    const css = getComputedStyle(document.documentElement);
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = css.getPropertyValue('--border');
+    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    if (!s.length) return;
+    const tMax = Math.max(1, s[s.length - 1].t);
+    const range = Math.max(span * 0.05, ...s.map(p => Math.abs(p.x - x0)));
+    ctx.strokeStyle = css.getPropertyValue('--accent');
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    s.forEach((p, i) => {
+        const x = p.t / tMax * w;
+        const y = h / 2 - (p.x - x0) / range * (h / 2 - 6);
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+}
+
+window.addEventListener('beforeunload', () => { stopAll(); });
+</script>
+</body>
+</html>
