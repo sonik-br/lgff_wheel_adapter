@@ -398,6 +398,32 @@ async function record(ms, actions) {
     return { x0, s: out };
 }
 
+// Sends `cmd` on F0 and records until stop(dx) is true or `maxMs` passes,
+// then stops F0 and keeps recording `tailMs`. stopAt = ms of the stop
+// condition, null if it never came.
+async function recordUntil(maxMs, cmd, stop, tailMs) {
+    samples = [];
+    let x0 = currentX();
+    recording = true;
+    const t0 = performance.now();
+    await send(cmd);
+    let stopAt = null;
+    while (performance.now() - t0 < maxMs) {
+        await sleep(5);
+        checkStop();
+        if (x0 === null && samples.length) x0 = samples[0].x;
+        const x = currentX();
+        if (x0 !== null && x !== null && stop(x - x0)) { stopAt = performance.now() - t0; break; }
+    }
+    await send(C.STOP_F0);
+    await sleep(tailMs);
+    recording = false;
+    if (x0 === null && samples.length) x0 = samples[0].x;
+    const out = samples.map(s => ({ t: s.t - t0, x: s.x }));
+    drawPlot(out, x0);
+    return { x0, s: out, stopAt };
+}
+
 // Movement analysis. "dx" is in wheel counts, positive = X increases
 // (turning right on Logitech wheels).
 function analyze(rec) {
@@ -613,10 +639,21 @@ async function runTests() {
     step('Variable with stepping', async () => {
         // From 0x70 (light right push) up: the push turns left when the
         // level passes 0x80. Byte 4 = T1/S1 (PDF). Stepping runs to full
-        // force, so each one is stopped at about a third (~0.5 ms loops).
-        for (const [ts, hold] of [['81', 250], ['F1', 450]]) {
-            await loadedTest(`Variable 08 70 step b4=${ts}`, `11 08 70 80 ${ts} 00 00`, hold, 1000,
-                rec => { const r = turnaround(rec); return r ? `, turns at ${ms(r.t)}` : ', no turn (not stepping?)'; });
+        // force, and wheels step at different speeds (DFGT ~0.5 ms per loop,
+        // G29 in PS3 mode ~2 ms), so each run stops as soon as the wheel has
+        // gone 10 % left, or after 2.5 s.
+        for (const ts of ['81', 'F1']) {
+            const name = `Variable 08 70 step b4=${ts}`;
+            await recenter();
+            const rec = await recordUntil(2500, `11 08 70 80 ${ts} 00 00`, (dx) => dx <= -span * 0.10, 500);
+            await send(C.STOP_F0);
+            const a = analyze(rec);
+            const r = turnaround(rec);
+            let line = `${name}: `;
+            if (rec.stopAt === null) line += `no stop condition in 2.5s, peak ${dirName(a.peak)} ${pct(a.peak)}` + (r ? `, turns at ${ms(r.t)}` : ', no turn (not stepping?)');
+            else line += `steps: reached 10% left at ${ms(rec.stopAt)}, first move ${ms(a.first)}` + (r ? `, turns at ${ms(r.t)}` : '');
+            addResult(line);
+            addTrace(name, rec);
         }
     });
 
