@@ -297,6 +297,13 @@ document.getElementById('btnConnect').addEventListener('click', async () => {
             setStatus('Could not find the wheel axis in this device. Is it a wheel?', 'bad');
             return;
         }
+        // PS4-mode wheels use a DS4-style report: the first X axis is the
+        // stick, the wheel is the 16-bit value at data byte 42.
+        if (dev.productId === 0xC260 || dev.productId === 0xC267) {
+            layout.xOffset = 42 * 8;
+            layout.xSize = 16;
+            layout.xMax = 65535;
+        }
         dev.addEventListener('inputreport', onInputReport);
         const name = KNOWN[dev.productId] || HIDPP[dev.productId] || 'unknown model';
         if (HIDPP[dev.productId]) {
